@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pole-Cloud</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      display: block;
+    }
+    #hidden-canvas {
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="hidden-canvas"></canvas>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "../node_modules/three/build/three.module.js"
+      }
+    }
+  </script>
+  
+  <script type="module">
+    // ABOUTME: Main application logic for pole-cloud particle system
+    // ABOUTME: Handles image sampling, particle physics, and state machine for projection mapping
+    
+    import * as THREE from 'three';
+
+    // Resolution configuration for extreme vertical aspect ratio (telephone pole)
+    const RESOLUTION_CONFIG = {
+      width: 1080,   // Virtual canvas width
+      height: 3840,  // Virtual canvas height (extreme vertical for pole)
+      aspectRatio: 1080 / 3840
+    };
+
+    // ============================================
+    // CONFIGURATION - Adjust these parameters
+    // ============================================
+    const PARAMS = {
+      gravityStrength: .01,      // How fast particles fall (0.001 - 5.0) - lower = slower
+      shredVariance: 1.5,        // Spread between light/heavy particles (0.1 - 3.0)
+      particleSize: 2.0,         // Visual size of each point (0.5 - 10.0)
+      staticTime: 0.3            // Time image stays static at top (seconds)
+    };
+
+    // State machine states
+    const STATES = {
+      STATIC: 'STATIC',
+      DISSOLVE: 'DISSOLVE'
+    };
+
+    // Image queue - will be populated dynamically
+    let IMAGE_QUEUE = [];
+    let currentImageIndex = 0;
+
+    // Supported image formats
+    const SUPPORTED_FORMATS = ['.png', '.jpg', '.jpeg', '.gif', '.bmp', '.webp'];
+
+    // Scene setup
+    let scene, camera, renderer;
+    let particleSystem = null;
+    let particleData = null;
+    let currentState = STATES.STATIC;
+    let stateStartTime = 0;
+    let clock = new THREE.Clock();
+
+    // Hidden canvas for image sampling
+    const hiddenCanvas = document.getElementById('hidden-canvas');
+    const hiddenCtx = hiddenCanvas.getContext('2d');
+
+    // Physics constants
+    const GRAVITY = 0.001;
+    const Y_FLOOR = -1.0;  // Bottom of the pole in normalized coordinates
+
+    function init() {
+      // Scene
+      scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x000000);
+
+      // Camera (orthographic for 2D projection mapping)
+      const aspect = RESOLUTION_CONFIG.aspectRatio;
+      camera = new THREE.OrthographicCamera(
+        -aspect, aspect,  // left, right
+        1, -1,            // top, bottom
+        0.1, 1000
+      );
+      camera.position.z = 5;
+
+      // Renderer
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      document.body.appendChild(renderer.domElement);
+
+      // Scan assets folder and load first image
+      scanAssetsFolder();
+
+      // Start animation loop
+      animate();
+
+      // Handle window resize
+      window.addEventListener('resize', onWindowResize);
+    }
+
+    function scanAssetsFolder() {
+      const fs = require('fs');
+      const path = require('path');
+
+      const assetsPath = path.join(__dirname, '..', 'assets');
+
+      try {
+        const files = fs.readdirSync(assetsPath);
+
+        // Filter for supported image formats
+        IMAGE_QUEUE = files.filter(file => {
+          const ext = path.extname(file).toLowerCase();
+          return SUPPORTED_FORMATS.includes(ext);
+        }).sort(); // Sort alphabetically
+
+        if (IMAGE_QUEUE.length === 0) {
+          console.error('No images found in assets folder!');
+          return;
+        }
+
+        console.log(`Found ${IMAGE_QUEUE.length} images:`, IMAGE_QUEUE);
+
+        // Load first image
+        loadNextImage();
+
+      } catch (error) {
+        console.error('Error scanning assets folder:', error);
+      }
+    }
+
+
+
+    function loadNextImage() {
+      const imagePath = `../assets/${IMAGE_QUEUE[currentImageIndex]}`;
+      const img = new Image();
+
+      img.onload = () => {
+        sampleImage(img);
+        currentImageIndex = (currentImageIndex + 1) % IMAGE_QUEUE.length;
+      };
+
+      img.onerror = () => {
+        console.error(`Failed to load image: ${imagePath}`);
+        // Try next image
+        currentImageIndex = (currentImageIndex + 1) % IMAGE_QUEUE.length;
+        setTimeout(() => loadNextImage(), 100);
+      };
+
+      img.src = imagePath;
+    }
+
+    function sampleImage(img) {
+      // Set hidden canvas to match image dimensions
+      hiddenCanvas.width = img.width;
+      hiddenCanvas.height = img.height;
+
+      // Draw image to hidden canvas
+      hiddenCtx.clearRect(0, 0, hiddenCanvas.width, hiddenCanvas.height);
+      hiddenCtx.drawImage(img, 0, 0);
+
+      // Get image data
+      const imageData = hiddenCtx.getImageData(0, 0, hiddenCanvas.width, hiddenCanvas.height);
+      const pixels = imageData.data;
+
+      // Sample pixels and create particle data
+      const positions = [];
+      const colors = [];
+      const velocities = [];
+      const masses = [];
+      const initialPositions = [];
+
+      const aspect = RESOLUTION_CONFIG.aspectRatio;
+
+      for (let y = 0; y < hiddenCanvas.height; y++) {
+        for (let x = 0; x < hiddenCanvas.width; x++) {
+          const i = (y * hiddenCanvas.width + x) * 4;
+          const alpha = pixels[i + 3];
+
+          // Only create particles for non-transparent pixels
+          if (alpha > 0) {
+            const r = pixels[i] / 255;
+            const g = pixels[i + 1] / 255;
+            const b = pixels[i + 2] / 255;
+
+            // Normalize coordinates to match aspect ratio
+            const nx = (x / hiddenCanvas.width) * 2 * aspect - aspect;
+            const ny = 1.0 - (y / hiddenCanvas.height) * 2;  // Start at top
+            const nz = (Math.random() - 0.5) * 0.1;  // Slight random Z variation
+
+            positions.push(nx, ny, nz);
+            initialPositions.push(nx, ny, nz);
+            colors.push(r, g, b);
+            velocities.push(0, 0, 0);
+
+            // Random mass for shredding effect (0.5 to 1.5)
+            const mass = 0.5 + Math.random() * 1.0;
+            masses.push(mass);
+          }
+        }
+      }
+
+      createParticleSystem(positions, colors, velocities, masses, initialPositions);
+
+      // Reset state machine
+      currentState = STATES.STATIC;
+      stateStartTime = clock.getElapsedTime();
+      updateStateDisplay();
+    }
+
+    function createParticleSystem(positions, colors, velocities, masses, initialPositions) {
+      // Remove old particle system
+      if (particleSystem) {
+        scene.remove(particleSystem);
+        particleSystem.geometry.dispose();
+        particleSystem.material.dispose();
+      }
+
+      // Create BufferGeometry
+      const geometry = new THREE.BufferGeometry();
+      const positionArray = new Float32Array(positions);
+      geometry.setAttribute('position', new THREE.BufferAttribute(positionArray, 3));
+      geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+
+      // Store particle data for physics updates
+      // Use the SAME array reference as the geometry attribute
+      particleData = {
+        positions: positionArray,  // Same reference as geometry attribute
+        initialPositions: new Float32Array(initialPositions),
+        velocities: new Float32Array(velocities),
+        masses: new Float32Array(masses),
+        count: positions.length / 3
+      };
+
+      // Create shader material for GPU performance
+      const material = new THREE.PointsMaterial({
+        size: PARAMS.particleSize,
+        vertexColors: true,
+        transparent: true,
+        opacity: 1.0,
+        sizeAttenuation: false
+      });
+
+      particleSystem = new THREE.Points(geometry, material);
+      scene.add(particleSystem);
+    }
+
+    function updateParticles(deltaTime) {
+      if (!particleSystem || !particleData) return;
+
+      const positions = particleData.positions;
+      const velocities = particleData.velocities;
+      const masses = particleData.masses;
+      const count = particleData.count;
+
+      if (currentState === STATES.DISSOLVE) {
+        let allParticlesAtFloor = true;
+
+        // Apply gravity with mass-based variation
+        for (let i = 0; i < count; i++) {
+          const i3 = i * 3;
+          const mass = masses[i];
+
+          // y_i(t) = y_initial - (g * m_i * t)
+          const gravity = GRAVITY * PARAMS.gravityStrength * mass * PARAMS.shredVariance;
+          velocities[i3 + 1] -= gravity;
+
+          // Update position
+          positions[i3 + 1] += velocities[i3 + 1];
+
+          // Check floor collision
+          if (positions[i3 + 1] < Y_FLOOR) {
+            positions[i3 + 1] = Y_FLOOR;
+            velocities[i3 + 1] = 0;
+          }
+
+          // Check if this particle has reached the floor (position-based check)
+          if (positions[i3 + 1] > Y_FLOOR) {
+            allParticlesAtFloor = false;
+          }
+        }
+
+        // Update geometry
+        particleSystem.geometry.attributes.position.needsUpdate = true;
+
+        // If all particles have reached the floor, load next image
+        if (allParticlesAtFloor) {
+          console.log('All particles at floor - loading next image');
+          loadNextImage();
+        }
+      }
+
+      if (currentState === STATES.STATIC) {
+        // Ensure full opacity and normal size
+        particleSystem.material.opacity = 1.0;
+        particleSystem.material.size = PARAMS.particleSize;
+      }
+    }
+
+    function updateStateMachine() {
+      const elapsed = clock.getElapsedTime() - stateStartTime;
+
+      switch (currentState) {
+        case STATES.STATIC:
+          if (elapsed > PARAMS.staticTime) {
+            currentState = STATES.DISSOLVE;
+            stateStartTime = clock.getElapsedTime();
+            updateStateDisplay();
+          }
+          break;
+
+        case STATES.DISSOLVE:
+          // Particle completion is now detected in updateParticles()
+          // No timer needed here
+          break;
+      }
+    }
+
+    function updateStateDisplay() {
+      console.log('State:', currentState);
+    }
+
+    function animate() {
+      requestAnimationFrame(animate);
+
+      const deltaTime = clock.getDelta();
+
+      updateParticles(deltaTime);
+      updateStateMachine();
+
+      renderer.render(scene, camera);
+    }
+
+    function onWindowResize() {
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    // Initialize application
+    init();
+  </script>
+</body>
+</html>
+
